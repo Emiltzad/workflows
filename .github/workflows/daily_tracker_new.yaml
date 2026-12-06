@@ -2,49 +2,82 @@ name: High-Frequency Stock Data Collector (True Cycle)
 
 on:
   schedule:
-    # Trigger less often (e.g., every 4 or 5 hours) to spin up a fresh loop runner
+    # 09:00 UTC on weekdays (adjust to your target market's UTC window)
     - cron: '0 9 * * 1-5'
-  workflow_dispatch: 
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 270
 
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
 
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.10'
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
 
-    - name: Install Dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install yfinance pandas numpy pytz
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install yfinance pandas numpy pytz
 
-    # We tell Python to handle the 5-minute loop inside the single runner session
-    - name: Run Data Collector Continuous Cycle
-      run: |
-        python -c '
-        import time, subprocess
-        
-        # Loop 600 times (48 * 5 minutes = 4 hours total duration)
-        for i in range(600):
-            print(f"--- Cycle {i+1} starting ---")
-            
-            # Execute your collection script
-            subprocess.run(["python", "collector_script_new.py"])
-            
-            # Commit and push right after collecting
-            subprocess.run(["git", "config", "--global", "user.name", "Automation Bot"])
-            subprocess.run(["git", "config", "--global", "user.email", "bot@github.com"])
-            subprocess.run(["git", "add", "stock_history_db.json"])
-            # The "|| true" prevents the workflow failing if there are no new changes
-            subprocess.run("git commit -m \"Auto-update high-frequency stock database [skip ci]\" || true", shell=True)
-            subprocess.run(["git", "push", "origin", "main"])
-            
-            print("Cycle completed. Sleeping for 5 minutes...")
-            time.sleep(300) 
-        '
+      - name: Run Data Collector Continuous Cycle
+        env:
+          CYCLES: "48"
+          SLEEP_SECONDS: "300"
+        run: |
+          python - <<'EOF'
+          import os
+          import subprocess
+          import time
+
+          cycles = int(os.environ["CYCLES"])
+          sleep_seconds = int(os.environ["SLEEP_SECONDS"])
+          db_file = "stock_history_db.json"
+
+          subprocess.run(["git", "config", "user.name", "Automation Bot"], check=True)
+          subprocess.run(["git", "config", "user.email", "bot@github.com"], check=True)
+
+          for i in range(cycles):
+              cycle_start = time.monotonic()
+              print(f"--- Cycle {i + 1}/{cycles} starting ---")
+
+              collector = subprocess.run(["python", "collector_script_new.py"])
+              if collector.returncode != 0:
+                  print(f"Warning: collector_script_new.py exited with {collector.returncode}")
+
+              status = subprocess.run(
+                  ["git", "status", "--porcelain", "--", db_file],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+
+              if status.stdout.strip():
+                  subprocess.run(["git", "pull", "--rebase", "--autostash", "origin", "main"], check=True)
+                  subprocess.run(["git", "add", db_file], check=True)
+                  subprocess.run(
+                      ["git", "commit", "-m", "Auto-update high-frequency stock database [skip ci]"],
+                      check=True,
+                  )
+                  subprocess.run(["git", "push", "origin", "main"], check=True)
+                  print("Committed and pushed updates.")
+              else:
+                  print("No changes to stock_history_db.json; skipping commit/push.")
+
+              if i < cycles - 1:
+                  elapsed = time.monotonic() - cycle_start
+                  wait_time = max(0.0, sleep_seconds - elapsed)
+                  print(f"Cycle completed in {elapsed:.1f}s. Sleeping for {wait_time:.1f}s...")
+                  time.sleep(wait_time)
+          EOF
